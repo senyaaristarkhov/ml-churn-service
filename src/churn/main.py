@@ -2,8 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Body, FastAPI, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import Body, FastAPI, Query
 import pandas as pd
 from pydantic import Field
 
@@ -12,24 +11,47 @@ from schemas import (
     DatasetRowChurn,
     DatasetInfo,
     DatasetLoaded,
+    FeatureSchema,
+    ModelSchema,
     ModelStatus,
     PredictionResponseChurn,
     SplitInfo,
     SplitPartInfo,
+    StrictFeatureVectorChurn,
+    TrainingConfigChurn,
     TrainMetrics,
 )
 from dataset import load_dataframe
-from errors import DatasetError, DatasetNotLoadedError, ModelNotTrainedError, ServiceError
-from utils import FEATURES, prepare_data, split_xy, split_data
+from errors import DatasetError, DatasetNotLoadedError, ModelNotTrainedError
+from error_handlers import (
+    INTERNAL_ERROR_RESPONSE,
+    PREDICT_ERROR_RESPONSES,
+    TRAIN_ERROR_RESPONSES,
+    VALIDATION_ERROR_RESPONSE,
+    register_error_handlers,
+)
+from utils import CATEGORICAL_FEATURES, FEATURES, TARGET, prepare_data, split_xy, split_data
 from ml_model import (
     evaluate_model,
+    known_categories,
     load_churn_model,
     predict_churn,
+    prepare_model_input,
+    resolve_hyperparameters,
     save_churn_model,
     train_churn_model,
 )
 
 MAX_BATCH_SIZE = 1000
+
+# Features are listed in two places: FeatureVectorChurn fields and FEATURES in utils.py.
+# If they ever drift apart, fail right at startup instead of predicting with wrong data.
+if set(FeatureVectorChurn.model_fields) != set(FEATURES):
+    raise RuntimeError(
+        "FeatureVectorChurn fields and utils.FEATURES differ: "
+        f"only in schema {sorted(set(FeatureVectorChurn.model_fields) - set(FEATURES))}, "
+        f"only in FEATURES {sorted(set(FEATURES) - set(FeatureVectorChurn.model_fields))}"
+    )
 
 logger = logging.getLogger("uvicorn.error")  # shows up in the uvicorn console output
 
@@ -62,13 +84,9 @@ async def lifespan(app: FastAPI):
     yield  # the server is running while we are here
 
 
-app = FastAPI(lifespan=lifespan)
-
-
-@app.exception_handler(ServiceError)
-def service_error_handler(request: Request, exc: ServiceError) -> JSONResponse:
-    """Turn any ServiceError into a JSON answer with its own status code."""
-    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+# responses=...: every endpoint may answer 500 INTERNAL_ERROR, documented once for all
+app = FastAPI(lifespan=lifespan, responses=INTERNAL_ERROR_RESPONSE)
+register_error_handlers(app)  # all errors -> {"code", "message", "details"}
 
 
 def get_dataset() -> pd.DataFrame:
@@ -127,8 +145,8 @@ PREDICT_EXAMPLES = {
 }
 
 PredictRequest = Annotated[
-    FeatureVectorChurn
-    | Annotated[list[FeatureVectorChurn], Field(min_length=1, max_length=MAX_BATCH_SIZE)],
+    StrictFeatureVectorChurn
+    | Annotated[list[StrictFeatureVectorChurn], Field(min_length=1, max_length=MAX_BATCH_SIZE)],
     Body(openapi_examples=PREDICT_EXAMPLES),
 ]
 
@@ -136,7 +154,7 @@ PredictRequest = Annotated[
 @app.post(
     "/predict",
     response_model=PredictionResponseChurn,
-    responses={409: {"description": "Model is not trained yet"}},
+    responses=PREDICT_ERROR_RESPONSES,
 )
 def predict(data: PredictRequest):
     """Predict churn for one client or a list of clients (up to 1000).
@@ -150,8 +168,9 @@ def predict(data: PredictRequest):
     if app.state.model is None:
         raise ModelNotTrainedError()
     clients = data if isinstance(data, list) else [data]
-    X = pd.DataFrame([c.model_dump() for c in clients], columns=FEATURES)
-    predictions = predict_churn(app.state.model["pipeline"], X)
+    pipeline = app.state.model["pipeline"]
+    X = prepare_model_input(pipeline, [c.model_dump() for c in clients])
+    predictions = predict_churn(pipeline, X)
     return PredictionResponseChurn(predictions=predictions)
 
 
@@ -162,7 +181,11 @@ def dataset_load():
     return DatasetLoaded(message="dataset loaded", n_rows=len(df))
 
 
-@app.get("/dataset/preview", response_model=list[DatasetRowChurn])
+@app.get(
+    "/dataset/preview",
+    response_model=list[DatasetRowChurn],
+    responses=VALIDATION_ERROR_RESPONSE,  # n is checked (1..100): document our 422 format
+)
 def dataset_preview(n: int = Query(default=5, ge=1, le=100)):
     df = get_dataset()
     return df.head(n).to_dict(orient="records")
@@ -194,14 +217,44 @@ def dataset_split_info():
     return SplitInfo(train=split_part_info(y_train), test=split_part_info(y_test))
 
 
-@app.post("/model/train", response_model=TrainMetrics)
-def train_model():
+TRAIN_EXAMPLES = {
+    "default": {
+        "summary": "Default: logreg with balanced classes",
+        "value": {},
+    },
+    "logreg": {
+        "summary": "Logistic regression with stronger regularization",
+        "value": {"model_type": "logreg", "hyperparameters": {"alpha": 10.0}},
+    },
+    "random_forest": {
+        "summary": "Random forest",
+        "value": {
+            "model_type": "random_forest",
+            "hyperparameters": {"n_estimators": 200, "max_depth": 8},
+        },
+    },
+}
+
+
+@app.post("/model/train", response_model=TrainMetrics, responses=TRAIN_ERROR_RESPONSES)
+def train_model(
+    config: Annotated[
+        TrainingConfigChurn | None, Body(openapi_examples=TRAIN_EXAMPLES)
+    ] = None,
+):
+    """Train a churn model on the loaded dataset and save it.
+
+    The request body is optional: without it the default config is used.
+    """
+    if config is None:  # no body sent -> default config
+        config = TrainingConfigChurn()
     X, y = split_xy(get_dataset())
     X_train, X_test, y_train, y_test = split_data(X, y)
-    pipeline = train_churn_model(X_train, y_train)
+    pipeline = train_churn_model(X_train, y_train, config.model_type, config.hyperparameters)
     metrics = evaluate_model(pipeline, X_test, y_test)
+    hyperparameters = resolve_hyperparameters(config.model_type, config.hyperparameters)
     # Save first: if saving fails, ModelSaveError -> 500 and the previous model stays in use
-    app.state.model = save_churn_model(pipeline, metrics)
+    app.state.model = save_churn_model(pipeline, metrics, config.model_type, hyperparameters)
     return TrainMetrics(**metrics)
 
 
@@ -213,5 +266,36 @@ def model_status():
     return ModelStatus(
         trained=True,
         trained_at=bundle["trained_at"],
+        model_type=bundle["model_type"],
+        hyperparameters=bundle["hyperparameters"],
         metrics=TrainMetrics(**bundle["metrics"]),
     )
+
+
+@app.get("/model/schema", response_model=ModelSchema)
+def model_schema():
+    """Input features the model expects: name, JSON type, limits and numeric/categorical kind.
+
+    Works without a trained model. When a model is trained, the order of features follows
+    the model and categorical features also list the values seen in training.
+    """
+    properties = FeatureVectorChurn.model_json_schema()["properties"]  # types and limits
+    bundle = app.state.model
+    if bundle is None:
+        names, categories = FEATURES, {}
+    else:
+        pipeline = bundle["pipeline"]
+        names, categories = list(pipeline.feature_names_in_), known_categories(pipeline)
+
+    features = [
+        FeatureSchema(
+            name=name,
+            type=properties[name]["type"],
+            kind="categorical" if name in CATEGORICAL_FEATURES else "numeric",
+            minimum=properties[name].get("minimum"),
+            maximum=properties[name].get("maximum"),
+            known_values=categories.get(name),
+        )
+        for name in names
+    ]
+    return ModelSchema(target=TARGET, model_trained=bundle is not None, features=features)
